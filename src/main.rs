@@ -34,17 +34,13 @@ fn main() -> ExitCode {
         }
     };
 
-    match run_with_config(RunConfig {
+    if let Err(err) = run_with_config(RunConfig {
         mode,
         event_name,
         event_json,
         state_dir,
     }) {
-        Ok(report) if report.success => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
-        Err(err) => {
-            eprintln!("herdr-worktree-lifecycle: {err}");
-            ExitCode::FAILURE
-        }
+        eprintln!("herdr-worktree-lifecycle: {err}");
     }
+    ExitCode::SUCCESS
 }

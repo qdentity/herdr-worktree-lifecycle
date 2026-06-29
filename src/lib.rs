@@ -33,6 +33,7 @@ pub struct RunConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatus {
     Dispatched,
+    SkippedInvalidEvent,
     SkippedNoop,
     SkippedMissingPrimary,
     SkippedMissingWrapper,
@@ -68,11 +69,26 @@ impl From<serde_json::Error> for PluginError {
 }
 
 pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
-    fs::create_dir_all(&config.state_dir)?;
-
-    let envelope: EventEnvelope = serde_json::from_str(&config.event_json)
-        .map_err(|err| PluginError(format!("invalid HERDR_PLUGIN_EVENT_JSON: {err}")))?;
-    let (payload_kind, payload) = envelope.into_payload()?;
+    let envelope: EventEnvelope = match serde_json::from_str(&config.event_json) {
+        Ok(envelope) => envelope,
+        Err(err) => {
+            eprintln!("herdr-worktree-lifecycle: invalid HERDR_PLUGIN_EVENT_JSON: {err}");
+            return Ok(RunReport {
+                status: RunStatus::SkippedInvalidEvent,
+                success: true,
+            });
+        }
+    };
+    let (payload_kind, payload) = match envelope.into_payload() {
+        Ok(payload) => payload,
+        Err(err) => {
+            eprintln!("herdr-worktree-lifecycle: invalid HERDR_PLUGIN_EVENT_JSON: {err}");
+            return Ok(RunReport {
+                status: RunStatus::SkippedInvalidEvent,
+                success: true,
+            });
+        }
+    };
     if !config.event_name.is_empty() && config.event_name != payload_kind.dot_name() {
         eprintln!(
             "herdr-worktree-lifecycle: HERDR_PLUGIN_EVENT={} does not match payload event {}; continuing",
@@ -81,15 +97,52 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
         );
     }
 
-    let worktree_identity = PathIdentity::from_path(&payload.worktree_path)?;
-    let _lock = acquire_path_lock(&config.state_dir, &worktree_identity.hash)?;
+    if payload_kind == EventKind::Opened && payload.already_open {
+        eprintln!(
+            "herdr-worktree-lifecycle: worktree {} is already open; no-op",
+            payload.worktree_path
+        );
+        return Ok(RunReport {
+            status: RunStatus::SkippedNoop,
+            success: true,
+        });
+    }
+
+    let worktree_identity = match PathIdentity::from_path(&payload.worktree_path) {
+        Ok(identity) => identity,
+        Err(err) => {
+            eprintln!("herdr-worktree-lifecycle: invalid HERDR_PLUGIN_EVENT_JSON: {err}");
+            return Ok(RunReport {
+                status: RunStatus::SkippedInvalidEvent,
+                success: true,
+            });
+        }
+    };
+
+    if let Err(err) = fs::create_dir_all(&config.state_dir) {
+        eprintln!(
+            "herdr-worktree-lifecycle: failed to create HERDR_PLUGIN_STATE_DIR {}: {err}; continuing without reliable state",
+            config.state_dir.display()
+        );
+    }
+
+    let _lock = match acquire_path_lock(&config.state_dir, &worktree_identity.hash) {
+        Ok(lock) => Some(lock),
+        Err(err) => {
+            eprintln!(
+                "herdr-worktree-lifecycle: failed to acquire state lock for {}: {err}; continuing without lock",
+                payload.worktree_path
+            );
+            None
+        }
+    };
 
     let sidecar_primary = if payload.primary.is_none() {
         read_primary_sidecar(
             &config.state_dir,
             &worktree_identity.hash,
             &worktree_identity.normalized,
-        )?
+        )
     } else {
         None
     };
@@ -115,7 +168,27 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
             success: true,
         });
     };
-    let primary_normalized = normalize_absolute_path_lexically(&primary)?;
+    let primary_normalized = match normalize_absolute_path_lexically(&primary) {
+        Ok(path) => path,
+        Err(err) => {
+            eprintln!("herdr-worktree-lifecycle: invalid primary repo_root {primary}: {err}");
+            if config.mode == Mode::Setup {
+                write_setup_status(
+                    &config.state_dir,
+                    &worktree_identity.hash,
+                    "failed",
+                    &config.event_name,
+                    &payload.worktree_path,
+                    &primary,
+                    "invalid primary repo_root",
+                );
+            }
+            return Ok(RunReport {
+                status: RunStatus::SkippedInvalidEvent,
+                success: true,
+            });
+        }
+    };
 
     if worktree_identity.normalized == primary_normalized {
         eprintln!(
@@ -140,12 +213,17 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
     }
 
     if config.mode == Mode::Setup {
-        write_primary_sidecar(
+        if let Err(err) = write_primary_sidecar(
             &config.state_dir,
             &worktree_identity.hash,
             &worktree_identity.normalized,
             &primary,
-        )?;
+        ) {
+            eprintln!(
+                "herdr-worktree-lifecycle: failed to write primary sidecar for {}: {err}; continuing",
+                payload.worktree_path
+            );
+        }
         write_setup_status(
             &config.state_dir,
             &worktree_identity.hash,
@@ -216,7 +294,7 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
             }
             return Ok(RunReport {
                 status: RunStatus::Dispatched,
-                success: false,
+                success: true,
             });
         }
     };
@@ -245,7 +323,7 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
     }
     Ok(RunReport {
         status: RunStatus::Dispatched,
-        success,
+        success: true,
     })
 }
 
@@ -303,21 +381,26 @@ impl EventEnvelope {
 enum EventData {
     #[serde(rename = "worktree_created")]
     Created {
+        #[serde(default)]
         workspace: WorkspaceInfo,
         worktree: WorktreeInfo,
     },
     #[serde(rename = "worktree_opened")]
     Opened {
+        #[serde(default)]
         workspace: WorkspaceInfo,
         worktree: WorktreeInfo,
+        #[serde(default)]
         already_open: bool,
     },
     #[serde(rename = "worktree_removed")]
     Removed {
+        #[serde(default)]
         workspace_id: String,
         #[serde(default)]
         workspace: Option<WorkspaceInfo>,
         worktree: WorktreeInfo,
+        #[serde(default)]
         forced: bool,
     },
 }
@@ -330,15 +413,15 @@ impl EventData {
                 worktree,
             } => (
                 EventKind::Created,
-                WorktreePayload::from_parts(workspace.worktree, worktree),
+                WorktreePayload::from_parts(workspace.worktree, worktree, false),
             ),
             Self::Opened {
                 workspace,
                 worktree,
-                already_open: _already_open,
+                already_open,
             } => (
                 EventKind::Opened,
-                WorktreePayload::from_parts(workspace.worktree, worktree),
+                WorktreePayload::from_parts(workspace.worktree, worktree, already_open),
             ),
             Self::Removed {
                 workspace_id: _workspace_id,
@@ -350,13 +433,14 @@ impl EventData {
                 WorktreePayload::from_parts(
                     workspace.and_then(|workspace| workspace.worktree),
                     worktree,
+                    false,
                 ),
             ),
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct WorkspaceInfo {
     #[serde(default)]
     worktree: Option<WorkspaceWorktreeInfo>,
@@ -379,17 +463,20 @@ struct WorktreePayload {
     worktree_path: String,
     branch: String,
     primary: Option<String>,
+    already_open: bool,
 }
 
 impl WorktreePayload {
     fn from_parts(
         workspace_worktree: Option<WorkspaceWorktreeInfo>,
         worktree: WorktreeInfo,
+        already_open: bool,
     ) -> Self {
         Self {
             worktree_path: worktree.path,
             branch: worktree.branch.unwrap_or_default(),
             primary: workspace_worktree.map(|worktree| worktree.repo_root),
+            already_open,
         }
     }
 }
@@ -490,16 +577,17 @@ fn read_primary_sidecar(
     state_dir: &Path,
     path_hash: &str,
     normalized_worktree: &str,
-) -> Result<Option<String>, PluginError> {
+) -> Option<String> {
     let path = primary_sidecar_path(state_dir, path_hash);
     let content = match fs::read_to_string(&path) {
         Ok(content) => content,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return None,
         Err(err) => {
-            return Err(PluginError(format!(
-                "failed to read {}: {err}",
+            eprintln!(
+                "herdr-worktree-lifecycle: failed to read primary sidecar {}: {err}; continuing without sidecar",
                 path.display()
-            )))
+            );
+            return None;
         }
     };
     let sidecar: PrimarySidecar = match serde_json::from_str(&content) {
@@ -509,7 +597,7 @@ fn read_primary_sidecar(
                 "herdr-worktree-lifecycle: invalid sidecar {}; skipping: {err}",
                 path.display()
             );
-            return Ok(None);
+            return None;
         }
     };
     if sidecar.worktree != normalized_worktree {
@@ -519,9 +607,9 @@ fn read_primary_sidecar(
             sidecar.worktree,
             normalized_worktree
         );
-        return Ok(None);
+        return None;
     }
-    Ok(Some(sidecar.primary))
+    Some(sidecar.primary)
 }
 
 fn primary_sidecar_path(state_dir: &Path, path_hash: &str) -> PathBuf {
@@ -615,6 +703,10 @@ mod tests {
             .replace("$PRIMARY", &json_path(primary))
     }
 
+    fn fixture_value(name: &str, worktree: &Path, primary: &Path) -> serde_json::Value {
+        serde_json::from_str(&fixture(name, worktree, primary)).unwrap()
+    }
+
     fn json_path(path: &Path) -> String {
         path.display().to_string().replace('\\', "\\\\")
     }
@@ -697,6 +789,88 @@ mod tests {
     }
 
     #[test]
+    fn noops_when_opened_payload_is_already_open() {
+        let root = temp_dir("already-open");
+        let primary = root.join("repo");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(&worktree).unwrap();
+        write_wrapper(&primary, "setup").unwrap();
+        let mut payload = fixture_value("opened-no-branch", &worktree, &primary);
+        payload["data"]["already_open"] = serde_json::Value::Bool(true);
+
+        let report = run(
+            Mode::Setup,
+            "worktree.opened",
+            payload.to_string(),
+            root.join("state"),
+        );
+
+        assert_eq!(report.status, RunStatus::SkippedNoop);
+        assert!(!primary.join("args.txt").exists());
+    }
+
+    #[test]
+    fn defaults_incidental_payload_fields() {
+        let root = temp_dir("payload-defaults");
+        let primary = root.join("repo");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(&worktree).unwrap();
+        write_wrapper(&primary, "setup").unwrap();
+
+        let mut opened = fixture_value("opened-no-branch", &worktree, &primary);
+        opened["data"]
+            .as_object_mut()
+            .unwrap()
+            .remove("already_open");
+        let opened_report = run(
+            Mode::Setup,
+            "worktree.opened",
+            opened.to_string(),
+            root.join("opened-state"),
+        );
+        assert_eq!(opened_report.status, RunStatus::Dispatched);
+
+        let mut created = fixture_value("created", &worktree, &primary);
+        created["data"].as_object_mut().unwrap().remove("workspace");
+        let created_report = run(
+            Mode::Setup,
+            "worktree.created",
+            created.to_string(),
+            root.join("created-state"),
+        );
+        assert_eq!(created_report.status, RunStatus::SkippedMissingPrimary);
+        assert!(created_report.success);
+
+        let mut removed = fixture_value("removed-no-workspace", &worktree, &primary);
+        let removed_data = removed["data"].as_object_mut().unwrap();
+        removed_data.remove("workspace_id");
+        removed_data.remove("forced");
+        let removed_report = run(
+            Mode::Teardown,
+            "worktree.removed",
+            removed.to_string(),
+            root.join("removed-state"),
+        );
+        assert_eq!(removed_report.status, RunStatus::SkippedMissingPrimary);
+        assert!(removed_report.success);
+    }
+
+    #[test]
+    fn invalid_event_json_is_recoverable_success() {
+        let root = temp_dir("invalid-json");
+
+        let report = run_with_config(RunConfig {
+            mode: Mode::Setup,
+            event_name: "worktree.created".to_string(),
+            event_json: "{".to_string(),
+            state_dir: root.join("state"),
+        })
+        .unwrap();
+
+        assert!(report.success);
+    }
+
+    #[test]
     fn sidecar_round_trips_primary_for_removed_payload_without_workspace() {
         let root = temp_dir("sidecar");
         let primary = root.join("repo");
@@ -749,6 +923,28 @@ mod tests {
 
         assert_eq!(report.status, RunStatus::SkippedMissingWrapper);
         assert!(report.success);
+    }
+
+    #[test]
+    fn state_dir_and_sidecar_failures_are_best_effort_before_dispatch() {
+        let root = temp_dir("state-best-effort");
+        let primary = root.join("repo");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(&worktree).unwrap();
+        write_wrapper(&primary, "setup").unwrap();
+        let state_file = root.join("state-is-file");
+        fs::write(&state_file, "not a directory").unwrap();
+
+        let report = run(
+            Mode::Setup,
+            "worktree.created",
+            fixture("created", &worktree, &primary),
+            state_file,
+        );
+
+        assert_eq!(report.status, RunStatus::Dispatched);
+        assert!(report.success);
+        assert!(primary.join("args.txt").exists());
     }
 
     #[test]
@@ -818,7 +1014,7 @@ mod tests {
         );
 
         assert_eq!(report.status, RunStatus::Dispatched);
-        assert!(!report.success);
+        assert!(report.success);
         let identity = PathIdentity::from_path(worktree.to_str().unwrap()).unwrap();
         let status = fs::read_to_string(state.join("setup-status").join(identity.hash)).unwrap();
         assert!(status.contains("state=failed\n"));
