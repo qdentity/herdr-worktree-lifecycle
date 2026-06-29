@@ -1,0 +1,17 @@
+{
+  "event": "worktree_removed",
+  "data": {
+    "type": "worktree_removed",
+    "workspace_id": "w_1",
+    "worktree": {
+      "path": "$WORKTREE",
+      "branch": "dvic/feature",
+      "is_bare": false,
+      "is_detached": false,
+      "is_prunable": false,
+      "is_linked_worktree": true,
+      "label": "feature"
+    },
+    "forced": true
+  }
+}

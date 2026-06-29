@@ -1,0 +1,21 @@
+id = "io.qdentity.worktree-lifecycle"
+name = "Qdentity Worktree Lifecycle"
+version = "0.1.0"
+min_herdr_version = "0.7.0"
+description = "Dispatch Herdr worktree events to repo-owned worktree setup and teardown wrappers."
+platforms = ["linux"]
+
+[[build]]
+command = ["cargo", "build", "--release"]
+
+[[events]]
+on = "worktree.created"
+command = ["./target/release/herdr-worktree-lifecycle", "setup"]
+
+[[events]]
+on = "worktree.opened"
+command = ["./target/release/herdr-worktree-lifecycle", "setup"]
+
+[[events]]
+on = "worktree.removed"
+command = ["./target/release/herdr-worktree-lifecycle", "teardown"]
