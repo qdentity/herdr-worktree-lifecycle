@@ -1,10 +1,15 @@
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -28,6 +33,12 @@ pub struct RunConfig {
     pub event_name: String,
     pub event_json: String,
     pub state_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenSetupLogConfig {
+    pub state_dir: PathBuf,
+    pub cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,7 +137,7 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
         );
     }
 
-    let _lock = match acquire_path_lock(&config.state_dir, &worktree_identity.hash) {
+    let path_lock = match acquire_path_lock(&config.state_dir, &worktree_identity.hash) {
         Ok(lock) => Some(lock),
         Err(err) => {
             eprintln!(
@@ -146,7 +157,7 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
     } else {
         None
     };
-    let Some(primary) = payload.primary.or(sidecar_primary) else {
+    let Some(primary) = payload.primary.clone().or(sidecar_primary) else {
         eprintln!(
             "herdr-worktree-lifecycle: no primary repo_root for {}; skipping {}",
             payload.worktree_path,
@@ -269,19 +280,77 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
         payload.worktree_path,
         primary
     );
-    let status = match Command::new(&wrapper)
-        .arg(&payload.branch)
-        .arg(&payload.worktree_path)
-        .arg(&primary)
-        .status()
-    {
+    let lock_state = if path_lock.is_some() {
+        "held"
+    } else {
+        "unavailable"
+    };
+    let setup_attempt = if config.mode == Mode::Setup {
+        Some(SetupAttempt::new(
+            &config.state_dir,
+            &worktree_identity.hash,
+            &payload,
+            &primary,
+            &wrapper,
+            lock_state,
+        ))
+    } else {
+        None
+    };
+    let ui_pane = if config.mode == Mode::Setup && path_lock.is_some() {
+        resolve_herdr_pane(&payload)
+    } else {
+        None
+    };
+    if let Some(pane_id) = ui_pane.as_deref() {
+        report_setup_status(pane_id, "setup...");
+    }
+
+    let status = match run_wrapper(&wrapper, &payload, &primary, setup_attempt.as_ref()) {
         Ok(status) => status,
         Err(err) => {
             eprintln!(
                 "herdr-worktree-lifecycle: failed to run {}: {err}",
                 wrapper.display()
             );
-            if config.mode == Mode::Setup {
+            if let Some(attempt) = setup_attempt.as_ref() {
+                let finished_unix_ms = unix_millis_now();
+                let duration_ms = finished_unix_ms.saturating_sub(attempt.started_unix_ms);
+                write_setup_status_extra(
+                    &config.state_dir,
+                    SetupStatusFields {
+                        path_hash: &worktree_identity.hash,
+                        state: "failed",
+                        event: &config.event_name,
+                        worktree: &payload.worktree_path,
+                        primary: &primary,
+                        detail: "failed to spawn setup wrapper",
+                        extra: &[
+                            ("log", attempt.log_path.display().to_string()),
+                            ("started_unix_ms", attempt.started_unix_ms.to_string()),
+                            ("finished_unix_ms", finished_unix_ms.to_string()),
+                            ("duration_ms", duration_ms.to_string()),
+                            ("exit_code", "spawn_failed".to_string()),
+                        ],
+                    },
+                );
+                write_attempt_metadata(
+                    attempt,
+                    "failed",
+                    finished_unix_ms,
+                    duration_ms,
+                    "spawn_failed",
+                );
+                retain_setup_logs(
+                    &config.state_dir,
+                    &worktree_identity.hash,
+                    Some(&attempt.log_path),
+                );
+                if let Some(pane_id) = ui_pane.as_deref() {
+                    report_setup_status(pane_id, "setup failed");
+                    show_setup_completion_toast(&payload, false, duration_ms);
+                }
+            } else if config.mode == Mode::Setup {
                 write_setup_status(
                     &config.state_dir,
                     &worktree_identity.hash,
@@ -300,19 +369,53 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
     };
     let success = status.success();
     if config.mode == Mode::Setup {
-        write_setup_status(
-            &config.state_dir,
-            &worktree_identity.hash,
-            if success { "ok" } else { "failed" },
-            &config.event_name,
-            &payload.worktree_path,
-            &primary,
-            if success {
-                "setup completed"
-            } else {
-                "setup wrapper failed"
-            },
-        );
+        if let Some(attempt) = setup_attempt.as_ref() {
+            let finished_unix_ms = unix_millis_now();
+            let duration_ms = finished_unix_ms.saturating_sub(attempt.started_unix_ms);
+            let exit_code = exit_code_label(&status);
+            write_setup_status_extra(
+                &config.state_dir,
+                SetupStatusFields {
+                    path_hash: &worktree_identity.hash,
+                    state: if success { "ok" } else { "failed" },
+                    event: &config.event_name,
+                    worktree: &payload.worktree_path,
+                    primary: &primary,
+                    detail: if success {
+                        "setup completed"
+                    } else {
+                        "setup wrapper failed"
+                    },
+                    extra: &[
+                        ("log", attempt.log_path.display().to_string()),
+                        ("started_unix_ms", attempt.started_unix_ms.to_string()),
+                        ("finished_unix_ms", finished_unix_ms.to_string()),
+                        ("duration_ms", duration_ms.to_string()),
+                        ("exit_code", exit_code.clone()),
+                    ],
+                },
+            );
+            write_attempt_metadata(
+                attempt,
+                if success { "ok" } else { "failed" },
+                finished_unix_ms,
+                duration_ms,
+                &exit_code,
+            );
+            retain_setup_logs(
+                &config.state_dir,
+                &worktree_identity.hash,
+                Some(&attempt.log_path),
+            );
+            if let Some(pane_id) = ui_pane.as_deref() {
+                if success {
+                    clear_setup_status(pane_id);
+                } else {
+                    report_setup_status(pane_id, "setup failed");
+                }
+                show_setup_completion_toast(&payload, success, duration_ms);
+            }
+        }
     }
     if !success {
         eprintln!(
@@ -325,6 +428,642 @@ pub fn run_with_config(config: RunConfig) -> Result<RunReport, PluginError> {
         status: RunStatus::Dispatched,
         success: true,
     })
+}
+
+#[derive(Debug)]
+struct SetupAttempt {
+    log_path: PathBuf,
+    metadata_path: PathBuf,
+    started_unix_ms: u128,
+    worktree: String,
+    primary: String,
+    branch: String,
+    wrapper: PathBuf,
+    lock: String,
+}
+
+impl SetupAttempt {
+    fn new(
+        state_dir: &Path,
+        path_hash: &str,
+        payload: &WorktreePayload,
+        primary: &str,
+        wrapper: &Path,
+        lock: &str,
+    ) -> Self {
+        let started_unix_ms = unix_millis_now();
+        let stem = format!("setup-{started_unix_ms}-{}", std::process::id());
+        let dir = state_dir.join("setup-logs").join(path_hash);
+        Self {
+            log_path: dir.join(format!("{stem}.log")),
+            metadata_path: dir.join(format!("{stem}.meta")),
+            started_unix_ms,
+            worktree: payload.worktree_path.clone(),
+            primary: primary.to_string(),
+            branch: payload.branch.clone(),
+            wrapper: wrapper.to_path_buf(),
+            lock: lock.to_string(),
+        }
+    }
+}
+
+fn run_wrapper(
+    wrapper: &Path,
+    payload: &WorktreePayload,
+    primary: &str,
+    setup_attempt: Option<&SetupAttempt>,
+) -> io::Result<ExitStatus> {
+    match setup_attempt {
+        Some(attempt) => run_setup_wrapper_logged(wrapper, payload, primary, attempt),
+        None => Command::new(wrapper)
+            .arg(&payload.branch)
+            .arg(&payload.worktree_path)
+            .arg(primary)
+            .status(),
+    }
+}
+
+fn run_setup_wrapper_logged(
+    wrapper: &Path,
+    payload: &WorktreePayload,
+    primary: &str,
+    attempt: &SetupAttempt,
+) -> io::Result<ExitStatus> {
+    let mut log = match open_private_log(&attempt.log_path) {
+        Ok(mut log) => {
+            write_log_header(&mut log, attempt)?;
+            Some(log)
+        }
+        Err(err) => {
+            eprintln!(
+                "herdr-worktree-lifecycle: failed to open setup log {}: {err}; running without capture",
+                attempt.log_path.display()
+            );
+            None
+        }
+    };
+
+    if log.is_none() {
+        return Command::new(wrapper)
+            .arg(&payload.branch)
+            .arg(&payload.worktree_path)
+            .arg(primary)
+            .status();
+    }
+
+    let mut child = Command::new(wrapper)
+        .arg(&payload.branch)
+        .arg(&payload.worktree_path)
+        .arg(primary)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(spawn_pipe_reader(stdout, tx.clone()));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(spawn_pipe_reader(stderr, tx.clone()));
+    }
+    drop(tx);
+
+    let mut writer_failed = false;
+    let mut log = log.take().unwrap();
+    for chunk in rx {
+        if !writer_failed && log.write_all(&chunk).is_err() {
+            writer_failed = true;
+            eprintln!(
+                "herdr-worktree-lifecycle: failed to write setup log {}; continuing to drain output",
+                attempt.log_path.display()
+            );
+        }
+    }
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let _ = log.flush();
+    child.wait()
+}
+
+fn spawn_pipe_reader<R>(mut reader: R, sender: mpsc::Sender<Vec<u8>>) -> thread::JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    thread::spawn(move || {
+        let mut buffer = [0_u8; 8192];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if sender.send(buffer[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+fn open_private_log(path: &Path) -> io::Result<File> {
+    let Some(parent) = path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "setup log path has no parent",
+        ));
+    };
+    fs::create_dir_all(parent)?;
+    set_private_dir_permissions(parent);
+
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
+fn set_private_dir_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(metadata) = fs::metadata(path) {
+            let mut permissions = metadata.permissions();
+            permissions.set_mode(0o700);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+fn write_log_header(log: &mut File, attempt: &SetupAttempt) -> io::Result<()> {
+    writeln!(log, "wrapper={}", attempt.wrapper.display())?;
+    writeln!(log, "branch={}", attempt.branch)?;
+    writeln!(log, "worktree={}", attempt.worktree)?;
+    writeln!(log, "primary={}", attempt.primary)?;
+    writeln!(log, "started_unix_ms={}", attempt.started_unix_ms)?;
+    writeln!(log)?;
+    Ok(())
+}
+
+fn write_attempt_metadata(
+    attempt: &SetupAttempt,
+    state: &str,
+    finished_unix_ms: u128,
+    duration_ms: u128,
+    exit_code: &str,
+) {
+    let content = format!(
+        "state={state}\nworktree={}\nprimary={}\nbranch={}\nstarted_unix_ms={}\nfinished_unix_ms={finished_unix_ms}\nduration_ms={duration_ms}\nexit_code={exit_code}\nlog={}\nlock={}\n",
+        attempt.worktree,
+        attempt.primary,
+        attempt.branch,
+        attempt.started_unix_ms,
+        attempt.log_path.display(),
+        attempt.lock,
+    );
+    if let Err(err) = atomic_write(&attempt.metadata_path, content.as_bytes()) {
+        eprintln!(
+            "herdr-worktree-lifecycle: failed to write setup attempt metadata {}: {err}",
+            attempt.metadata_path.display()
+        );
+    }
+}
+
+fn retain_setup_logs(state_dir: &Path, path_hash: &str, preserve_log: Option<&Path>) {
+    let dir = state_dir.join("setup-logs").join(path_hash);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut attempts = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("meta") {
+            continue;
+        }
+        let metadata = read_kv_file(&path);
+        let finished = metadata
+            .get("finished_unix_ms")
+            .and_then(|value| value.parse::<u128>().ok())
+            .unwrap_or(0);
+        let log = metadata.get("log").map(PathBuf::from);
+        attempts.push((finished, path, log));
+    }
+    attempts.sort_by_key(|attempt| std::cmp::Reverse(attempt.0));
+    for (_, metadata_path, log_path) in attempts.into_iter().skip(20) {
+        if preserve_log
+            .zip(log_path.as_deref())
+            .is_some_and(|(preserve, log)| preserve == log)
+        {
+            continue;
+        }
+        if let Some(log_path) = log_path {
+            let _ = fs::remove_file(log_path);
+        }
+        let _ = fs::remove_file(metadata_path);
+    }
+}
+
+pub fn select_setup_log(state_dir: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
+    if let Some(cwd) = cwd {
+        if let Some(log) = select_setup_log_for_cwd(state_dir, cwd) {
+            return Some(log);
+        }
+        if let Some(git_root) = git_worktree_root(cwd) {
+            if let Ok(identity) = PathIdentity::from_path(&git_root) {
+                let status = read_kv_file(&state_dir.join("setup-status").join(identity.hash));
+                if let Some(log) = status.get("log").filter(|log| !log.is_empty()) {
+                    return Some(PathBuf::from(log));
+                }
+            }
+        }
+    }
+    latest_failed_setup_log(state_dir)
+}
+
+pub fn open_setup_log_with_config(config: OpenSetupLogConfig) -> Result<bool, PluginError> {
+    let cwd = match config.cwd {
+        Some(cwd) => Some(cwd),
+        None => current_herdr_pane_cwd(),
+    };
+    let Some(log) = select_setup_log(&config.state_dir, cwd.as_deref()) else {
+        eprintln!("herdr-worktree-lifecycle: no setup log found");
+        return Ok(false);
+    };
+    open_setup_log_pane(&log);
+    Ok(true)
+}
+
+fn current_herdr_pane_cwd() -> Option<PathBuf> {
+    if !herdr_enabled() {
+        return std::env::current_dir().ok();
+    }
+    let output = run_herdr_output(&["pane", "current", "--current"], Duration::from_secs(2))?;
+    if !output.status.success() {
+        return std::env::current_dir().ok();
+    }
+    let response: PaneCurrentResponse = serde_json::from_slice(&output.stdout).ok()?;
+    response
+        .result
+        .pane
+        .foreground_cwd
+        .or(response.result.pane.cwd)
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+}
+
+fn open_setup_log_pane(log: &Path) {
+    let log = log.display().to_string();
+    let _ = run_herdr_status(
+        &[
+            "plugin",
+            "pane",
+            "open",
+            "--plugin",
+            "io.qdentity.worktree-lifecycle",
+            "--entrypoint",
+            "setup-log",
+            "--placement",
+            "tab",
+            "--focus",
+            "--env",
+            &format!("HERDR_WORKTREE_SETUP_LOG={log}"),
+        ],
+        Duration::from_secs(2),
+    );
+}
+
+pub fn run_setup_log_viewer_from_env() -> Result<(), PluginError> {
+    let log = std::env::var("HERDR_WORKTREE_SETUP_LOG").map_err(|err| {
+        PluginError(format!(
+            "missing HERDR_WORKTREE_SETUP_LOG for setup-log pane: {err}"
+        ))
+    })?;
+    run_setup_log_viewer(Path::new(&log))
+}
+
+pub fn run_setup_log_viewer(log: &Path) -> Result<(), PluginError> {
+    if command_exists("less") {
+        let status = Command::new("less").arg("+F").arg(log).status()?;
+        if status.success() {
+            return Ok(());
+        }
+    }
+    let content = fs::read_to_string(log)?;
+    print!("{content}");
+    println!();
+    println!("Press Enter to close.");
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    Ok(())
+}
+
+fn command_exists(command: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|path| {
+            let candidate = path.join(command);
+            candidate.is_file()
+        })
+    })
+}
+
+fn select_setup_log_for_cwd(state_dir: &Path, cwd: &Path) -> Option<PathBuf> {
+    let cwd = normalize_absolute_path_lexically(cwd.to_str()?).ok()?;
+    let status_dir = state_dir.join("setup-status");
+    let mut best: Option<(usize, PathBuf)> = None;
+    for entry in fs::read_dir(status_dir).ok()?.flatten() {
+        let status = read_kv_file(&entry.path());
+        let worktree = status.get("worktree")?;
+        let log = status.get("log")?;
+        if log.is_empty() {
+            continue;
+        }
+        let worktree = normalize_absolute_path_lexically(worktree).ok()?;
+        if path_contains(&worktree, &cwd) {
+            let len = worktree.len();
+            if best.as_ref().is_none_or(|(best_len, _)| len > *best_len) {
+                best = Some((len, PathBuf::from(log)));
+            }
+        }
+    }
+    best.map(|(_, log)| log)
+}
+
+fn latest_failed_setup_log(state_dir: &Path) -> Option<PathBuf> {
+    let logs_dir = state_dir.join("setup-logs");
+    let mut best: Option<(u128, PathBuf)> = None;
+    for worktree_entry in fs::read_dir(logs_dir).ok()?.flatten() {
+        let Ok(attempts) = fs::read_dir(worktree_entry.path()) else {
+            continue;
+        };
+        for attempt in attempts.flatten() {
+            if attempt.path().extension().and_then(|ext| ext.to_str()) != Some("meta") {
+                continue;
+            }
+            let metadata = read_kv_file(&attempt.path());
+            if metadata.get("state").map(String::as_str) != Some("failed") {
+                continue;
+            }
+            let finished = metadata
+                .get("finished_unix_ms")
+                .and_then(|value| value.parse::<u128>().ok())
+                .unwrap_or(0);
+            let Some(log) = metadata.get("log").filter(|log| !log.is_empty()) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_finished, _)| finished > *best_finished)
+            {
+                best = Some((finished, PathBuf::from(log)));
+            }
+        }
+    }
+    best.map(|(_, log)| log)
+}
+
+fn read_kv_file(path: &Path) -> std::collections::HashMap<String, String> {
+    let mut values = std::collections::HashMap::new();
+    let Ok(content) = fs::read_to_string(path) else {
+        return values;
+    };
+    for line in content.lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            values.insert(key.to_string(), value.to_string());
+        }
+    }
+    values
+}
+
+fn path_contains(parent: &str, child: &str) -> bool {
+    if parent == child {
+        return true;
+    }
+    child
+        .strip_prefix(parent)
+        .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn git_worktree_root(cwd: &Path) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(cwd)
+        .arg("rev-parse")
+        .arg("--show-toplevel")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let root = String::from_utf8(output.stdout).ok()?;
+    let root = root.trim();
+    (!root.is_empty()).then(|| root.to_string())
+}
+
+fn herdr_enabled() -> bool {
+    std::env::var_os("HERDR_WORKTREE_LIFECYCLE_ENABLE_HERDR").is_some()
+        || std::env::var_os("HERDR_PLUGIN_ID").is_some()
+}
+
+fn herdr_bin() -> String {
+    std::env::var("HERDR_BIN_PATH").unwrap_or_else(|_| "herdr".to_string())
+}
+
+fn resolve_herdr_pane(payload: &WorktreePayload) -> Option<String> {
+    if !herdr_enabled() {
+        return None;
+    }
+    let workspace = payload
+        .open_workspace_id
+        .as_deref()
+        .or(payload.workspace_id.as_deref())?;
+    let output = run_herdr_output(
+        &["pane", "list", "--workspace", workspace],
+        Duration::from_secs(2),
+    )?;
+    if !output.status.success() {
+        return None;
+    }
+    let panes: PaneListResponse = serde_json::from_slice(&output.stdout).ok()?;
+    let target_tab = payload.active_tab_id.as_deref();
+    panes
+        .result
+        .panes
+        .iter()
+        .find(|pane| target_tab.is_none_or(|tab| pane.tab_id.as_deref() == Some(tab)))
+        .or_else(|| panes.result.panes.first())
+        .map(|pane| pane.pane_id.clone())
+}
+
+fn report_setup_status(pane_id: &str, status: &str) {
+    let _ = run_herdr_status(
+        &[
+            "pane",
+            "report-metadata",
+            pane_id,
+            "--source",
+            "worktree-lifecycle",
+            "--custom-status",
+            status,
+        ],
+        Duration::from_secs(2),
+    );
+}
+
+fn clear_setup_status(pane_id: &str) {
+    let _ = run_herdr_status(
+        &[
+            "pane",
+            "report-metadata",
+            pane_id,
+            "--source",
+            "worktree-lifecycle",
+            "--clear-custom-status",
+        ],
+        Duration::from_secs(2),
+    );
+}
+
+fn show_setup_completion_toast(payload: &WorktreePayload, success: bool, duration_ms: u128) {
+    let title = if success {
+        "Worktree setup complete"
+    } else {
+        "Worktree setup failed"
+    };
+    let label = if payload.branch.is_empty() {
+        payload.worktree_path.as_str()
+    } else {
+        payload.branch.as_str()
+    };
+    let body = format!("{label} in {}", format_duration(duration_ms));
+    let _ = run_herdr_status(
+        &[
+            "notification",
+            "show",
+            title,
+            "--body",
+            &body,
+            "--position",
+            "top-right",
+            "--sound",
+            if success { "done" } else { "request" },
+        ],
+        Duration::from_secs(2),
+    );
+}
+
+fn run_herdr_output(args: &[&str], timeout: Duration) -> Option<Output> {
+    let child = Command::new(herdr_bin())
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    wait_with_timeout(child, timeout)
+}
+
+fn run_herdr_status(args: &[&str], timeout: Duration) -> Option<ExitStatus> {
+    let child = Command::new(herdr_bin())
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    wait_status_with_timeout(child, timeout)
+}
+
+fn wait_status_with_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<ExitStatus> {
+    let deadline = SystemTime::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if SystemTime::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn wait_with_timeout(mut child: std::process::Child, timeout: Duration) -> Option<Output> {
+    let deadline = SystemTime::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if SystemTime::now() >= deadline {
+                    let _ = child.kill();
+                    return child.wait_with_output().ok();
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn format_duration(duration_ms: u128) -> String {
+    if duration_ms < 1000 {
+        format!("{duration_ms}ms")
+    } else {
+        format!("{:.1}s", duration_ms as f64 / 1000.0)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneListResponse {
+    result: PaneListResult,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneListResult {
+    panes: Vec<PaneInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneInfo {
+    pane_id: String,
+    #[serde(default)]
+    tab_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneCurrentResponse {
+    result: PaneCurrentResult,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneCurrentResult {
+    pane: PaneCurrentInfo,
+}
+
+#[derive(Debug, Deserialize)]
+struct PaneCurrentInfo {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    foreground_cwd: Option<String>,
+}
+
+fn exit_code_label(status: &ExitStatus) -> String {
+    status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_string())
+}
+
+fn unix_millis_now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 impl Mode {
@@ -413,7 +1152,7 @@ impl EventData {
                 worktree,
             } => (
                 EventKind::Created,
-                WorktreePayload::from_parts(workspace.worktree, worktree, false),
+                WorktreePayload::from_parts(workspace, worktree, false),
             ),
             Self::Opened {
                 workspace,
@@ -421,7 +1160,7 @@ impl EventData {
                 already_open,
             } => (
                 EventKind::Opened,
-                WorktreePayload::from_parts(workspace.worktree, worktree, already_open),
+                WorktreePayload::from_parts(workspace, worktree, already_open),
             ),
             Self::Removed {
                 workspace_id: _workspace_id,
@@ -430,11 +1169,7 @@ impl EventData {
                 forced: _forced,
             } => (
                 EventKind::Removed,
-                WorktreePayload::from_parts(
-                    workspace.and_then(|workspace| workspace.worktree),
-                    worktree,
-                    false,
-                ),
+                WorktreePayload::from_parts(workspace.unwrap_or_default(), worktree, false),
             ),
         }
     }
@@ -442,6 +1177,10 @@ impl EventData {
 
 #[derive(Debug, Default, Deserialize)]
 struct WorkspaceInfo {
+    #[serde(default)]
+    workspace_id: String,
+    #[serde(default)]
+    active_tab_id: String,
     #[serde(default)]
     worktree: Option<WorkspaceWorktreeInfo>,
 }
@@ -456,6 +1195,8 @@ struct WorktreeInfo {
     path: String,
     #[serde(default)]
     branch: Option<String>,
+    #[serde(default)]
+    open_workspace_id: Option<String>,
 }
 
 #[derive(Debug)]
@@ -464,19 +1205,24 @@ struct WorktreePayload {
     branch: String,
     primary: Option<String>,
     already_open: bool,
+    workspace_id: Option<String>,
+    active_tab_id: Option<String>,
+    open_workspace_id: Option<String>,
 }
 
 impl WorktreePayload {
-    fn from_parts(
-        workspace_worktree: Option<WorkspaceWorktreeInfo>,
-        worktree: WorktreeInfo,
-        already_open: bool,
-    ) -> Self {
+    fn from_parts(workspace: WorkspaceInfo, worktree: WorktreeInfo, already_open: bool) -> Self {
+        let workspace_id = (!workspace.workspace_id.is_empty()).then_some(workspace.workspace_id);
+        let active_tab_id =
+            (!workspace.active_tab_id.is_empty()).then_some(workspace.active_tab_id);
         Self {
             worktree_path: worktree.path,
             branch: worktree.branch.unwrap_or_default(),
-            primary: workspace_worktree.map(|worktree| worktree.repo_root),
+            primary: workspace.worktree.map(|worktree| worktree.repo_root),
             already_open,
+            workspace_id,
+            active_tab_id,
+            open_workspace_id: worktree.open_workspace_id,
         }
     }
 }
@@ -625,14 +1371,50 @@ fn write_setup_status(
     primary: &str,
     detail: &str,
 ) {
-    let path = state_dir.join("setup-status").join(path_hash);
+    write_setup_status_extra(
+        state_dir,
+        SetupStatusFields {
+            path_hash,
+            state,
+            event,
+            worktree,
+            primary,
+            detail,
+            extra: &[],
+        },
+    );
+}
+
+struct SetupStatusFields<'a> {
+    path_hash: &'a str,
+    state: &'a str,
+    event: &'a str,
+    worktree: &'a str,
+    primary: &'a str,
+    detail: &'a str,
+    extra: &'a [(&'a str, String)],
+}
+
+fn write_setup_status_extra(state_dir: &Path, fields: SetupStatusFields<'_>) {
+    let path = state_dir.join("setup-status").join(fields.path_hash);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().to_string())
         .unwrap_or_else(|_| "0".to_string());
-    let content = format!(
+    let state = fields.state;
+    let event = fields.event;
+    let worktree = fields.worktree;
+    let primary = fields.primary;
+    let detail = fields.detail;
+    let mut content = format!(
         "state={state}\nevent={event}\nworktree={worktree}\nprimary={primary}\nupdated_unix_ms={now}\ndetail={detail}\n"
     );
+    for (key, value) in fields.extra {
+        content.push_str(key);
+        content.push('=');
+        content.push_str(value);
+        content.push('\n');
+    }
     if let Err(err) = atomic_write(&path, content.as_bytes()) {
         eprintln!(
             "herdr-worktree-lifecycle: failed to write setup status {}: {err}",
@@ -676,8 +1458,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_dir(name: &str) -> PathBuf {
         let id = NEXT_TEMP.fetch_add(1, Ordering::SeqCst);
@@ -737,6 +1521,12 @@ mod tests {
             state_dir,
         })
         .unwrap()
+    }
+
+    fn status_value<'a>(status: &'a str, key: &str) -> Option<&'a str> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
     }
 
     #[test]
@@ -1003,7 +1793,12 @@ mod tests {
         let primary = root.join("repo");
         let worktree = root.join("repo-feature");
         fs::create_dir_all(&worktree).unwrap();
-        write_wrapper_body(&primary, "setup", "#!/bin/sh\nexit 7\n").unwrap();
+        write_wrapper_body(
+            &primary,
+            "setup",
+            "#!/bin/sh\nprintf 'stdout line\\n'\nprintf 'stderr line\\n' >&2\nexit 7\n",
+        )
+        .unwrap();
         let state = root.join("state");
 
         let report = run(
@@ -1019,5 +1814,222 @@ mod tests {
         let status = fs::read_to_string(state.join("setup-status").join(identity.hash)).unwrap();
         assert!(status.contains("state=failed\n"));
         assert!(status.contains("detail=setup wrapper failed\n"));
+        assert!(status.contains("exit_code=7\n"));
+        assert!(status.contains("duration_ms="));
+        let log = status_value(&status, "log").expect("status should record setup log path");
+        let log_content = fs::read_to_string(log).unwrap();
+        assert!(log_content.contains("wrapper="));
+        assert!(log_content.contains("stdout line\n"));
+        assert!(log_content.contains("stderr line\n"));
+        #[cfg(unix)]
+        {
+            let log_path = Path::new(log);
+            let log_mode = fs::metadata(log_path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(log_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(log_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+    }
+
+    #[test]
+    fn setup_log_selection_prefers_current_worktree_then_latest_failed_attempt() {
+        let root = temp_dir("select-log");
+        let state = root.join("state");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(worktree.join("nested")).unwrap();
+        let identity = PathIdentity::from_path(worktree.to_str().unwrap()).unwrap();
+        let log = state
+            .join("setup-logs")
+            .join(&identity.hash)
+            .join("setup-current.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "current").unwrap();
+        write_setup_status_extra(
+            &state,
+            SetupStatusFields {
+                path_hash: &identity.hash,
+                state: "ok",
+                event: "worktree.created",
+                worktree: worktree.to_str().unwrap(),
+                primary: "/primary",
+                detail: "setup completed",
+                extra: &[("log", log.display().to_string())],
+            },
+        );
+
+        assert_eq!(
+            select_setup_log(&state, Some(&worktree.join("nested"))).unwrap(),
+            log
+        );
+
+        let failed_dir = state.join("setup-logs").join("failedhash");
+        fs::create_dir_all(&failed_dir).unwrap();
+        let old_failed = failed_dir.join("old.log");
+        let new_failed = failed_dir.join("new.log");
+        fs::write(&old_failed, "old").unwrap();
+        fs::write(&new_failed, "new").unwrap();
+        fs::write(
+            failed_dir.join("old.meta"),
+            format!(
+                "state=failed\nfinished_unix_ms=10\nlog={}\n",
+                old_failed.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            failed_dir.join("new.meta"),
+            format!(
+                "state=failed\nfinished_unix_ms=20\nlog={}\n",
+                new_failed.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(select_setup_log(&state, None).unwrap(), new_failed);
+    }
+
+    #[test]
+    fn setup_log_retention_keeps_latest_twenty_attempts() {
+        let root = temp_dir("retention");
+        let primary = root.join("repo");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(&worktree).unwrap();
+        write_wrapper_body(&primary, "setup", "#!/bin/sh\nprintf 'attempt\\n'\n").unwrap();
+        let state = root.join("state");
+
+        for _ in 0..22 {
+            let report = run(
+                Mode::Setup,
+                "worktree.created",
+                fixture("created", &worktree, &primary),
+                state.clone(),
+            );
+            assert_eq!(report.status, RunStatus::Dispatched);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        let identity = PathIdentity::from_path(worktree.to_str().unwrap()).unwrap();
+        let log_dir = state.join("setup-logs").join(identity.hash);
+        let logs = fs::read_dir(&log_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("log"))
+            .count();
+        let metadata = fs::read_dir(&log_dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("meta"))
+            .count();
+
+        assert_eq!(logs, 20);
+        assert_eq!(metadata, 20);
+    }
+
+    #[test]
+    fn setup_reports_status_and_completion_toast_when_herdr_is_available() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let root = temp_dir("herdr-ui");
+        let primary = root.join("repo");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(&worktree).unwrap();
+        write_wrapper_body(&primary, "setup", "#!/bin/sh\nprintf 'ok\\n'\n").unwrap();
+        let fake_herdr = root.join("herdr");
+        let fake_log = root.join("herdr-calls.log");
+        fs::write(
+            &fake_herdr,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1 $2\" = 'pane list' ]; then printf '%s\\n' '{{\"result\":{{\"panes\":[{{\"pane_id\":\"w_1:p1\",\"tab_id\":\"w_1:t1\"}}]}}}}'; fi\n",
+                fake_log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&fake_herdr).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_herdr, permissions).unwrap();
+
+        std::env::set_var("HERDR_WORKTREE_LIFECYCLE_ENABLE_HERDR", "1");
+        std::env::set_var("HERDR_BIN_PATH", &fake_herdr);
+        let report = run(
+            Mode::Setup,
+            "worktree.created",
+            fixture("created", &worktree, &primary),
+            root.join("state"),
+        );
+        std::env::remove_var("HERDR_BIN_PATH");
+        std::env::remove_var("HERDR_WORKTREE_LIFECYCLE_ENABLE_HERDR");
+
+        assert_eq!(report.status, RunStatus::Dispatched);
+        let calls = fs::read_to_string(fake_log).unwrap();
+        assert!(calls.contains("pane list --workspace w_1"));
+        assert!(calls.contains(
+            "pane report-metadata w_1:p1 --source worktree-lifecycle --custom-status setup..."
+        ));
+        assert!(calls.contains(
+            "pane report-metadata w_1:p1 --source worktree-lifecycle --clear-custom-status"
+        ));
+        assert!(calls.contains("notification show Worktree setup complete"));
+    }
+
+    #[test]
+    fn open_setup_log_action_opens_selected_log_in_new_tab() {
+        let _env_lock = ENV_LOCK.lock().unwrap();
+        let root = temp_dir("open-log-action");
+        let state = root.join("state");
+        let worktree = root.join("repo-feature");
+        fs::create_dir_all(worktree.join("nested")).unwrap();
+        let identity = PathIdentity::from_path(worktree.to_str().unwrap()).unwrap();
+        let log = state
+            .join("setup-logs")
+            .join(&identity.hash)
+            .join("setup-current.log");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, "current").unwrap();
+        write_setup_status_extra(
+            &state,
+            SetupStatusFields {
+                path_hash: &identity.hash,
+                state: "failed",
+                event: "worktree.created",
+                worktree: worktree.to_str().unwrap(),
+                primary: "/primary",
+                detail: "setup failed",
+                extra: &[("log", log.display().to_string())],
+            },
+        );
+
+        let fake_herdr = root.join("herdr");
+        let fake_log = root.join("herdr-calls.log");
+        fs::write(
+            &fake_herdr,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+                fake_log.display()
+            ),
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&fake_herdr).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&fake_herdr, permissions).unwrap();
+
+        std::env::set_var("HERDR_WORKTREE_LIFECYCLE_ENABLE_HERDR", "1");
+        std::env::set_var("HERDR_BIN_PATH", &fake_herdr);
+        let opened = open_setup_log_with_config(OpenSetupLogConfig {
+            state_dir: state,
+            cwd: Some(worktree.join("nested")),
+        })
+        .unwrap();
+        std::env::remove_var("HERDR_BIN_PATH");
+        std::env::remove_var("HERDR_WORKTREE_LIFECYCLE_ENABLE_HERDR");
+
+        assert!(opened);
+        let calls = fs::read_to_string(fake_log).unwrap();
+        assert!(calls.contains(
+            "plugin pane open --plugin io.qdentity.worktree-lifecycle --entrypoint setup-log --placement tab --focus --env HERDR_WORKTREE_SETUP_LOG="
+        ));
+        assert!(calls.contains(log.to_str().unwrap()));
     }
 }
