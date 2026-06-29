@@ -19,3 +19,15 @@ command = ["./target/release/herdr-worktree-lifecycle", "setup"]
 [[events]]
 on = "worktree.removed"
 command = ["./target/release/herdr-worktree-lifecycle", "teardown"]
+
+[[actions]]
+id = "open-setup-log"
+title = "Open setup log"
+description = "Open the setup log for the current worktree, or the latest failed setup log."
+command = ["./target/release/herdr-worktree-lifecycle", "open-setup-log"]
+
+[[panes]]
+id = "setup-log"
+title = "Setup Log"
+placement = "tab"
+command = ["./target/release/herdr-worktree-lifecycle", "setup-log"]

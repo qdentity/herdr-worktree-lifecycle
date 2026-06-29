@@ -4,6 +4,10 @@ Herdr plugin that dispatches worktree lifecycle events to repo-owned wrappers:
 
 - `worktree.created` and `worktree.opened` run `scripts/worktree-setup`.
 - `worktree.removed` runs `scripts/worktree-teardown`.
+- setup output is captured to private logs under `HERDR_PLUGIN_STATE_DIR`.
+- setup reports `setup...` while running, clears it on success, and leaves
+  `setup failed` on failure when Herdr can attach metadata to the worktree pane.
+- setup completion shows one Herdr notification with the result and duration.
 
 Install:
 
@@ -28,3 +32,13 @@ Herdr runs plugin hooks asynchronously and concurrently. This plugin serializes
 events per worktree path and writes setup status markers under
 `HERDR_PLUGIN_STATE_DIR`, but a newly opened worktree may still be setting up
 when an agent starts.
+
+Open the setup log for the current worktree:
+
+```sh
+herdr plugin action invoke open-setup-log --plugin io.qdentity.worktree-lifecycle
+```
+
+The action opens a new Herdr tab using `less +F` when available, with a
+hold-open fallback. If there is no current worktree log, it opens the latest
+failed setup log. The plugin keeps the latest 20 setup logs per worktree.
